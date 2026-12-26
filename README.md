@@ -78,3 +78,44 @@ Accept-Language: ru. Методы API:
 
 Ответы имеют вид {"data": ...}; ошибки — {"error": ...}
 (400 — неверные параметры, 404 — маршрут, 406 — заголовки).
+
+## Этап 3 — интеграционное тестирование
+
+```bash
+python -m coverage erase
+python -m coverage run --branch -m pytest -q
+python -m coverage report -m
+python -m coverage html
+```
+
+Конфигурация .coveragerc измеряет весь src, включая CLI, обработчики
+HTTP, модель, клиент и worker, без исключений. fail_under=100
+делает неполное покрытие ошибкой. Проверяются настоящие HTTP-запросы,
+другая SQLite-сессия, независимый процесс worker, успешные расчёты,
+ошибки CLI, Long Polling, тайм-ауты и неверные запросы.
+Откройте htmlcov/index.html для детализации. Скрипт демонстрации
+в examples не входит в исходный серверный пакет src.
+
+## Два примера
+
+В первом терминале: `python -m src.server --interval 1`.
+Во втором: `python -m examples.demo --start 100`.
+Для повторной демонстрации укажите новый --start (например, 200).
+
+| Вход | count | sum | average | minimum | maximum |
+|---|---:|---:|---:|---:|---:|
+| [1,2,3,4,5] | 5 | 15 | 3 | 1 | 5 |
+| [-10,-5,0,5,10] | 5 | 0 | 0 | -10 | 10 |
+
+## Структура
+
+- src/model.py — сущности и SQL-операции.
+- src/server.py — HTTP API, проверка заголовков и Long Polling.
+- src/worker.py — фоновые вычисления, запуск CLI, журнал.
+- src/client.py — HTTP-клиент, корутина execute_task.
+- src/cli.py, src/computation.py — утилита ПР2.
+- examples/ — входные файлы и демонстрационный сценарий.
+- tests/ — проверки CLI, интеграционные тесты и проверки исключений.
+- run.bat / run.sh — запуск сервера с worker.
+
+Не добавляйте в Git базу, журналы, виртуальное окружение и htmlcov.
