@@ -7,10 +7,15 @@ import subprocess
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from time import monotonic, sleep
 from urllib.parse import parse_qs, urlsplit
 
-from src.model import DataModel, SQLiteRepository
+from src.model import COMPLETE, DataModel, SQLiteRepository
 from src.worker import DEFAULT_INTERVAL
+
+MAX_WAIT = 5.0
+STATUS_INTERVAL = 0.05
+ZERO = 0
 
 
 ROUTES = (
@@ -124,7 +129,11 @@ class APIHandler(BaseHTTPRequestHandler):
 
     def _api_read_task(self, params, path_vars):
         """Прочитать задачу."""
-        return self.model.read_task(int(params["uid"]))
+        uid = int(params["uid"])
+        wait = float(params.get("wait", ZERO))
+        if not ZERO <= wait <= MAX_WAIT:
+            raise ValueError("wait должен быть от 0 до 5 секунд")
+        return wait_task(self.model, uid, wait)
 
     def _api_collect_response(self, params, path_vars):
         """Найти результаты задачи."""
@@ -137,6 +146,19 @@ class APIHandler(BaseHTTPRequestHandler):
     def _api_collect_report(self, params, path_vars):
         """Построить отчёт."""
         return self.model.collect_report()
+
+def wait_task(model, uid, wait):
+    """Держать HTTP-запрос открытым до завершения или тайм-аута."""
+    deadline = monotonic() + wait
+    while True:
+        task = model.read_task(uid)
+        if task is None or task["completed"] == COMPLETE:
+            return task
+        remaining = deadline - monotonic()
+        if remaining <= ZERO:
+            return task
+        sleep(min(STATUS_INTERVAL, remaining))
+
 
 def _optional_int(params, key):
     """Прочитать целочисленный параметр."""
@@ -159,7 +181,7 @@ def main(argv=None):
                         default=DEFAULT_INTERVAL)
     parser.add_argument("--no-worker", action="store_true")
     args = parser.parse_args(argv)
-    if args.interval <= 0:
+    if args.interval <= ZERO:
         parser.error("--interval must be positive")
     Path(args.db).parent.mkdir(parents=True, exist_ok=True)
     model = DataModel(SQLiteRepository(args.db))

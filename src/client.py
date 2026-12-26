@@ -1,8 +1,15 @@
 """HTTP-клиент варианта 23 с именами методов DataModel."""
 
+import asyncio
 import json
+from time import monotonic
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
+
+POLL_WAIT = 1.0
+DEFAULT_TIMEOUT = 30.0
+COMPLETE = 1
+ZERO = 0
 
 
 class APIClient:
@@ -54,9 +61,9 @@ class APIClient:
             "POST", f"/api/collect/task/{member}", **criteria
         )
 
-    def read_task(self, uid):
+    def read_task(self, uid, wait=None):
         """Прочитать задачу."""
-        return self._request("GET", "/api/read/task", uid=uid)
+        return self._request("GET", "/api/read/task", uid=uid, wait=wait)
 
     def collect_response(self, task):
         """Найти ответы."""
@@ -71,3 +78,25 @@ class APIClient:
     def collect_report(self):
         """Получить отчёт."""
         return self._request("POST", "/api/collect/report")
+
+    async def execute_task(self, uid, member, task_input, tags="",
+                           timeout=DEFAULT_TIMEOUT):
+        """Создать задачу, ждать через Long Polling и вернуть Response."""
+        if timeout <= ZERO:
+            raise ValueError("timeout must be positive")
+        await asyncio.to_thread(
+            self.save_task, uid, member, task_input, tags
+        )
+        deadline = monotonic() + timeout
+        while True:
+            remaining = deadline - monotonic()
+            if remaining <= ZERO:
+                raise TimeoutError(f"Task {uid}: ожидание истекло")
+            task = await asyncio.to_thread(
+                self.read_task, uid, min(POLL_WAIT, remaining)
+            )
+            if task["completed"] == COMPLETE:
+                responses = await asyncio.to_thread(
+                    self.collect_response, uid
+                )
+                return responses[0]

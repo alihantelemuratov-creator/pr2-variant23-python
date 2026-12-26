@@ -39,3 +39,42 @@ python -m src.server --interval 1
 Параметры сервера: --host (127.0.0.1), --port (8000),
 --db (data/variant23.sqlite3), --interval/-N (1 с), --no-worker.
 У worker: --db (обязательный), --interval (1 с).
+
+## Этап 2 — асинхронный клиент
+
+`APIClient.execute_task(uid, member, task_input, tags="", timeout=30)`
+— корутина. Создаёт Task и отправляет GET /api/read/task?uid=X&wait=1.
+HTTP-запрос остаётся открытым до завершения либо истечения wait;
+при отсутствии результата клиент повторяет Long Polling до общего
+тайм-аута. При завершении возвращает объект Response, включая ошибки.
+
+```python
+import asyncio
+import json
+from src.client import APIClient
+
+client = APIClient("http://127.0.0.1:8000")
+client.save_member(1)
+result = asyncio.run(client.execute_task(
+    1, 1, json.dumps({"numbers": [1, 2, 3, 4, 5]}), "demo"
+))
+print(result)
+```
+
+Все HTTP-запросы сохраняют заголовки ПР2: Accept: text/json,
+Accept-Language: ru. Методы API:
+
+| Метод | Маршрут | Параметры запроса |
+|---|---|---|
+| PUT | /api/save/member/:uid | ip, locale, datetime |
+| POST | /api/collect/member | uid, datetime, ip, locale (необяз.) |
+| GET | /api/read/member | uid |
+| PUT | /api/save/task/:uid | member, input, tags, datetime |
+| POST | /api/collect/task/:member | tags (необяз.) |
+| GET | /api/read/task | uid, wait (0–5 секунд) |
+| POST | /api/collect/response/:task | — |
+| GET | /api/read/response | uid |
+| POST | /api/collect/report | — |
+
+Ответы имеют вид {"data": ...}; ошибки — {"error": ...}
+(400 — неверные параметры, 404 — маршрут, 406 — заголовки).
