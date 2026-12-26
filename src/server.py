@@ -2,17 +2,15 @@
 
 import argparse
 import json
-import os
 import re
 import subprocess
 import sys
-import tempfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from time import monotonic
 from urllib.parse import parse_qs, urlsplit
 
-from src.model import DataModel, MemoryRepository, TinyDBRepository
+from src.model import DataModel, SQLiteRepository
+from src.worker import DEFAULT_INTERVAL
 
 
 ROUTES = (
@@ -32,7 +30,6 @@ class APIHandler(BaseHTTPRequestHandler):
     """Проверять заголовки и запускать действия модели."""
 
     model = None
-    test_mode = False
 
     def log_message(self, format_string, *args):
         """Не печатать служебные сообщения."""
@@ -109,16 +106,14 @@ class APIHandler(BaseHTTPRequestHandler):
         return self.model.read_member(int(params["uid"]))
 
     def _api_save_task(self, params, path_vars):
-        """Создать и запустить задачу."""
-        task = self.model.save_task(
+        """Сохранить задачу без запуска вычислений."""
+        return self.model.save_task(
             uid=int(path_vars["uid"]),
             member=int(params["member"]),
             task_input=params["input"],
             tags=params.get("tags", ""),
             date=_optional_int(params, "datetime"),
         )
-        self._execute(task)
-        return self.model.read_task(task["uid"])
 
     def _api_collect_task(self, params, path_vars):
         """Найти задачи."""
@@ -143,84 +138,48 @@ class APIHandler(BaseHTTPRequestHandler):
         """Построить отчёт."""
         return self.model.collect_report()
 
-    def _execute(self, task):
-        """Запустить вычисление либо тестовую заглушку."""
-        if self.test_mode:
-            self.model.finish_task(
-                task["uid"], "Тестовый режим", "mock", "", 0, False
-            )
-            return
-        started = monotonic()
-        output, status, failure = _run_cli(task["input"])
-        duration = max(0, int((monotonic() - started) * 1000))
-        self.model.finish_task(
-            task["uid"], output, status, failure, duration, True
-        )
-
-
 def _optional_int(params, key):
     """Прочитать целочисленный параметр."""
     return int(params[key]) if key in params else None
 
 
-def _run_cli(source):
-    """Запустить CLI через subprocess с временным файлом."""
-    filename = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w", encoding="utf-8", suffix=".json", delete=False
-        ) as handle:
-            handle.write(source)
-            filename = handle.name
-        result = subprocess.run(
-            [sys.executable, "-m", "src.cli", filename],
-            capture_output=True, text=True, encoding="utf-8",
-            timeout=15, check=False,
-        )
-        status = "ok" if result.returncode == 0 else "failed"
-        return result.stdout.strip(), status, result.stderr.strip()
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        return "", "failed", str(exc)
-    finally:
-        if filename and os.path.exists(filename):
-            os.unlink(filename)
-
-
-def make_server(host, port, model, test_mode=False):
+def make_server(host, port, model):
     """Создать сервер для заданной модели."""
-    handler = type(
-        "Variant23Handler", (APIHandler,),
-        {"model": model, "test_mode": test_mode},
-    )
+    handler = type("Variant23Handler", (APIHandler,), {"model": model})
     return ThreadingHTTPServer((host, port), handler)
 
 
 def main(argv=None):
-    """Запустить HTTP API с хранением в памяти."""
+    """Запустить HTTP API и отдельный рабочий процесс."""
     parser = argparse.ArgumentParser(description="HTTP API варианта №23")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
-    parser.add_argument("--test-mode", action="store_true")
-    parser.add_argument("--backend", choices=("memory", "tinydb"),
-                        default="memory")
-    parser.add_argument("--db", default="data/variant23.json")
+    parser.add_argument("--db", default="data/variant23.sqlite3")
+    parser.add_argument("--interval", "-N", type=float,
+                        default=DEFAULT_INTERVAL)
+    parser.add_argument("--no-worker", action="store_true")
     args = parser.parse_args(argv)
-    if args.backend == "tinydb":
-        Path(args.db).parent.mkdir(parents=True, exist_ok=True)
-        repo = TinyDBRepository(args.db)
-    else:
-        repo = MemoryRepository()
-    server = make_server(
-        args.host, args.port, DataModel(repo), args.test_mode
-    )
-    print(f"Сервер: http://{args.host}:{args.port}")
+    if args.interval <= 0:
+        parser.error("--interval must be positive")
+    Path(args.db).parent.mkdir(parents=True, exist_ok=True)
+    model = DataModel(SQLiteRepository(args.db))
+    server = make_server(args.host, args.port, model)
+    worker = None
     try:
+        if not args.no_worker:
+            worker = subprocess.Popen([
+                sys.executable, "-m", "src.worker",
+                "--db", args.db, "--interval", str(args.interval),
+            ])
+        print(f"Сервер: http://{args.host}:{server.server_port}", flush=True)
         server.serve_forever()
     except KeyboardInterrupt:
-        print("Сервер остановлен")
+        print("Сервер остановлен", flush=True)
     finally:
         server.server_close()
-        repo.close()
+        if worker is not None:
+            worker.terminate()
+            worker.wait()
 
 
 if __name__ == "__main__":

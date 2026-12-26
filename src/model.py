@@ -1,93 +1,146 @@
-"""Хранение Member, Task и Response в памяти (этап 2)."""
+"""Модель и SQLite-хранилище для независимых процессов."""
 
-from datetime import datetime, timezone
+import sqlite3
+from contextlib import contextmanager
+from time import time
+
+REPORT_WINDOW = 9 * 60
+PENDING = 0
+COMPLETE = 1
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS Member (
+    uid INTEGER PRIMARY KEY, datetime INTEGER NOT NULL,
+    ip TEXT NOT NULL, locale TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS Task (
+    uid INTEGER PRIMARY KEY, datetime INTEGER NOT NULL,
+    input TEXT NOT NULL, member INTEGER NOT NULL REFERENCES Member(uid),
+    tags TEXT NOT NULL, completed INTEGER NOT NULL,
+    launched INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS Response (
+    uid INTEGER PRIMARY KEY, datetime INTEGER NOT NULL,
+    response TEXT NOT NULL, status TEXT NOT NULL, failure TEXT NOT NULL,
+    task INTEGER NOT NULL UNIQUE REFERENCES Task(uid),
+    duration INTEGER NOT NULL
+);
+"""
 
 
 def utc_seconds():
     """Получить время UTC в секундах."""
-    return int(datetime.now(timezone.utc).timestamp())
+    return int(time())
 
 
-class MemoryRepository:
-    """Слой данных для этапа 2."""
-
-    def __init__(self):
-        self.records = {name: {} for name in ("Member", "Task", "Response")}
-
-    def save(self, table, item):
-        """Записать объект."""
-        self.records[table][item["uid"]] = dict(item)
-        return dict(item)
-
-    def read(self, table, uid):
-        """Прочитать объект по UID."""
-        item = self.records[table].get(uid)
-        return dict(item) if item else None
-
-    def collect(self, table, **criteria):
-        """Найти объекты по полям."""
-        values = sorted(self.records[table].values(), key=lambda x: x["uid"])
-        return [
-            dict(item) for item in values
-            if all(item.get(key) == value for key, value in criteria.items())
-        ]
-
-    def close(self):
-        """Хранилище в памяти не требует закрытия."""
-
-
-class TinyDBRepository:
-    """Документ-ориентированная СУБД TinyDB (этап 3)."""
+class SQLiteRepository:
+    """Общая база данных с отдельным соединением для каждой операции."""
 
     def __init__(self, path):
-        from tinydb import Query, TinyDB
+        self.path = str(path)
+        with self.connection() as conn:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.executescript(SCHEMA)
 
-        self.database = TinyDB(path, ensure_ascii=False)
-        self.query = Query()
+    @contextmanager
+    def connection(self):
+        """Открыть короткую транзакцию и гарантированно закрыть соединение."""
+        conn = sqlite3.connect(self.path, timeout=10)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys=ON")
+        try:
+            with conn:
+                yield conn
+        finally:
+            conn.close()
 
-    def save(self, table, item):
-        """Создать или заменить документ."""
-        self.database.table(table).upsert(
-            dict(item), self.query.uid == item["uid"]
-        )
-        return dict(item)
+    def save_member(self, item):
+        """Создать или обновить участника."""
+        with self.connection() as conn:
+            conn.execute(
+                "INSERT INTO Member VALUES (:uid,:datetime,:ip,:locale) "
+                "ON CONFLICT(uid) DO UPDATE SET datetime=excluded.datetime,"
+                "ip=excluded.ip, locale=excluded.locale", item,
+            )
+        return item
+
+    def enqueue(self, item):
+        """Сохранить задачу; повторный PUT не запускает её заново."""
+        with self.connection() as conn:
+            conn.execute(
+                "INSERT INTO Task VALUES "
+                "(:uid,:datetime,:input,:member,:tags,:completed,:launched) "
+                "ON CONFLICT(uid) DO NOTHING", item,
+            )
+            row = conn.execute(
+                "SELECT * FROM Task WHERE uid=?", (item["uid"],)
+            ).fetchone()
+        saved = dict(row)
+        keys = ("input", "member", "tags")
+        if tuple(saved[k] for k in keys) != tuple(item[k] for k in keys):
+            raise ValueError("UID уже занят другой задачей")
+        return saved
+
+    def rows(self, sql, args=()):
+        """Выполнить SELECT и вернуть список словарей."""
+        with self.connection() as conn:
+            return [dict(row) for row in conn.execute(sql, args)]
 
     def read(self, table, uid):
-        """Прочитать документ по UID."""
-        item = self.database.table(table).get(self.query.uid == uid)
-        return dict(item) if item else None
+        """Прочитать строку по UID."""
+        rows = self.rows(f"SELECT * FROM {table} WHERE uid=?", (uid,))
+        return rows[0] if rows else None
 
-    def collect(self, table, **criteria):
-        """Найти документы по указанным полям."""
-        items = self.database.table(table).all()
-        return [
-            dict(item) for item in sorted(items, key=lambda x: x["uid"])
-            if all(
-                item.get(key) == value for key, value in criteria.items()
+    def collect(self, table, **filters):
+        """Выбрать строки по заданным критериям."""
+        where = " AND ".join(f"{key}=?" for key in filters)
+        suffix = " WHERE " + where if where else ""
+        return self.rows(
+            f"SELECT * FROM {table}{suffix} ORDER BY uid",
+            tuple(filters.values()),
+        )
+
+    def launch(self, uid):
+        """Записать время начала выполнения."""
+        with self.connection() as conn:
+            conn.execute("UPDATE Task SET launched=? WHERE uid=?",
+                         (utc_seconds(), uid))
+
+    def finish(self, item):
+        """Атомарно сохранить Response и завершить Task."""
+        with self.connection() as conn:
+            cursor = conn.execute(
+                "INSERT INTO Response "
+                "(datetime,response,status,failure,task,duration) VALUES "
+                "(:datetime,:response,:status,:failure,:task,:duration)",
+                item,
             )
-        ]
+            conn.execute("UPDATE Task SET completed=? WHERE uid=?",
+                         (COMPLETE, item["task"]))
+        return dict(item, uid=cursor.lastrowid)
 
-    def close(self):
-        """Закрыть базу."""
-        self.database.close()
+    def report(self):
+        """Вернуть проекцию отчёта ПР2 за последние девять минут."""
+        return self.rows(
+            "SELECT m.ip, r.duration, t.tags FROM Response r "
+            "JOIN Task t ON t.uid=r.task JOIN Member m ON m.uid=t.member "
+            "WHERE r.datetime>? ORDER BY r.uid",
+            (utc_seconds() - REPORT_WINDOW,),
+        )
 
 
 class DataModel:
-    """Операции модели данных с названиями методов API-клиента."""
+    """Совместимые операции HTTP API и фонового процесса."""
 
     def __init__(self, repository):
         self.repository = repository
 
     def save_member(self, uid, ip, locale, datetime_value=None):
         """Создать участника."""
-        item = {
-            "uid": uid,
-            "datetime": utc_seconds() if datetime_value is None
-            else datetime_value,
-            "ip": ip,
-            "locale": locale,
-        }
-        return self.repository.save("Member", item)
+        date = utc_seconds() if datetime_value is None else datetime_value
+        return self.repository.save_member(
+            dict(uid=uid, datetime=date, ip=ip, locale=locale)
+        )
 
     def collect_member(self, **criteria):
         """Найти участников."""
@@ -98,38 +151,29 @@ class DataModel:
         return self.repository.read("Member", uid)
 
     def save_task(self, uid, member, task_input, tags="", date=None):
-        """Создать вычислительную задачу."""
+        """Добавить задачу в очередь, не выполняя расчёт."""
         if self.read_member(member) is None:
             raise ValueError("Участник с таким member не найден")
-        item = {
-            "uid": uid,
-            "datetime": utc_seconds() if date is None else date,
-            "input": task_input,
-            "member": member,
-            "tags": tags,
-            "completed": 0,
-            "launched": 0,
-        }
-        return self.repository.save("Task", item)
+        return self.repository.enqueue(dict(
+            uid=uid, datetime=utc_seconds() if date is None else date,
+            input=task_input, member=member, tags=tags,
+            completed=PENDING, launched=PENDING,
+        ))
 
-    def finish_task(self, uid, response, status, failure, duration, run):
-        """Записать результат вычисления."""
-        task = self.read_task(uid)
-        task["completed"] = int(status == "ok")
-        task["launched"] = int(run)
-        self.repository.save("Task", task)
-        existing = self.repository.collect("Response")
-        next_uid = max((r["uid"] for r in existing), default=0) + 1
-        item = {
-            "uid": next_uid,
-            "datetime": utc_seconds(),
-            "response": response,
-            "status": status,
-            "failure": failure,
-            "task": uid,
-            "duration": duration,
-        }
-        return self.repository.save("Response", item)
+    def pending_tasks(self):
+        """Выбрать незавершённые задачи."""
+        return self.repository.collect("Task", completed=PENDING)
+
+    def launch_task(self, uid):
+        """Записать время начала."""
+        self.repository.launch(uid)
+
+    def finish_task(self, uid, response, status, failure, duration):
+        """Записать результат, в том числе ошибку, и завершить задачу."""
+        return self.repository.finish(dict(
+            datetime=utc_seconds(), response=response, status=status,
+            failure=failure, task=uid, duration=duration,
+        ))
 
     def collect_task(self, member, **criteria):
         """Найти задачи участника."""
@@ -148,20 +192,5 @@ class DataModel:
         return self.repository.read("Response", uid)
 
     def collect_report(self):
-        """Построить отчёт по формуле (23)."""
-        threshold = utc_seconds() - 9 * 60
-        rows = []
-        for response in self.repository.collect("Response"):
-            if response["datetime"] <= threshold:
-                continue
-            task = self.read_task(response["task"])
-            if task is None:
-                continue
-            member = self.read_member(task["member"])
-            if member is not None:
-                rows.append({
-                    "ip": member["ip"],
-                    "duration": response["duration"],
-                    "tags": task["tags"],
-                })
-        return rows
+        """Выполнить запрос отчёта."""
+        return self.repository.report()
